@@ -8,7 +8,7 @@ Notable features:
 - norm after token embedding
 - no learnable params in rmsnorm
 - no bias in linear layers
-- Group-Query Attention (GQA) support for more efficient inference
+- Multi-head Latent Attention (MLA) (DeepSeek-V2) with decoupled RoPE (no caching yet)
 """
 
 import math
@@ -28,9 +28,58 @@ class GPTConfig:
     sequence_len: int = 1024
     vocab_size: int = 50304
     n_layer: int = 12
-    n_head: int = 6 # number of query heads
-    n_kv_head: int = 6 # number of key/value heads (GQA)
+    n_head: int = 6
     n_embd: int = 768
+    # MLA / RoPE
+    # If blank, defaults are derived from n_embd / n_head following DeepSeek-V2-style ratios.
+    mla_kv_latent_dim: int | None = None  # d_c (KV latent)
+    mla_q_latent_dim: int | None = None   # d_c' (Q latent)
+    rope_dim: int | None = None           # d_h^R (decoupled RoPE per head)
+
+    def get_head_dim(self) -> int:
+        head_dim = self.n_embd // self.n_head
+        assert self.n_embd % self.n_head == 0
+        return head_dim
+
+    def get_rope_dim(self) -> int:
+        """
+        Return the effective RoPE dimension (d_h^R) per head.
+
+        If `self.rope_dim` is None, default to min(64, head_dim) (computed from
+        n_embd/n_head) and round down to an even number (required for rotary
+        pairwise rotation).
+        """
+        head_dim = self.get_head_dim()
+        rope_dim = self.rope_dim
+        if rope_dim is None:
+            rope_dim = min(64, head_dim)
+        rope_dim = (rope_dim // 2) * 2  # must be even for RoPE pairing
+        assert rope_dim > 0, "rope_dim must be > 0"
+        return rope_dim
+
+    def get_mla_kv_latent_dim(self) -> int:
+        """
+        Return the effective MLA KV latent dimension (d_c).
+
+        If `self.mla_kv_latent_dim` is None, default to DeepSeek-V2-style sizing:
+        use d_c=512 for large models and scale down for small models.
+        """
+        kv_latent_dim = self.mla_kv_latent_dim
+        if kv_latent_dim is None:
+            kv_latent_dim = min(512, max(64, self.n_embd // 4))
+        return kv_latent_dim
+
+    def get_mla_q_latent_dim(self) -> int:
+        """
+        Return the effective MLA Q latent dimension (d_c').
+
+        If `self.mla_q_latent_dim` is None, default to DeepSeek-V2-style sizing:
+        use d_c'=1536 and d_c'=3*d_c, capped by model dim.
+        """
+        q_latent_dim = self.mla_q_latent_dim
+        if q_latent_dim is None:
+            q_latent_dim = min(self.n_embd, min(1536, self.get_mla_kv_latent_dim() * 3))
+        return q_latent_dim
 
 
 def norm(x):
@@ -51,55 +100,58 @@ class CausalSelfAttention(nn.Module):
         super().__init__()
         self.layer_idx = layer_idx
         self.n_head = config.n_head
-        self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
-        self.head_dim = self.n_embd // self.n_head
-        assert self.n_embd % self.n_head == 0
-        assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
-        self.c_q = nn.Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-        self.c_k = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_v = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.head_dim = config.get_head_dim()
+        self.kv_latent_dim = config.get_mla_kv_latent_dim()
+        self.q_latent_dim = config.get_mla_q_latent_dim()
+        self.rope_dim = config.get_rope_dim()
+
+        self.w_dq = nn.Linear(self.n_embd, self.q_latent_dim, bias=False)
+        self.w_uq = nn.Linear(self.q_latent_dim, self.n_head * self.head_dim, bias=False)       # q^C
+        self.w_qr = nn.Linear(self.q_latent_dim, self.n_head * self.rope_dim, bias=False)       # q^R (per head)
+        self.w_dkv = nn.Linear(self.n_embd, self.kv_latent_dim, bias=False)
+        self.w_uk = nn.Linear(self.kv_latent_dim, self.n_head * self.head_dim, bias=False)      # k^C
+        self.w_uv = nn.Linear(self.kv_latent_dim, self.n_head * self.head_dim, bias=False)      # v^C
+        self.w_kr = nn.Linear(self.n_embd, self.rope_dim, bias=False)                            # k^R (shared)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=False)
 
     def forward(self, x, cos_sin, kv_cache):
         B, T, C = x.size()
 
-        # Project the input to get queries, keys, and values
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
-
-        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin) # QK rotary embedding
-        q, k = norm(q), norm(k) # QK norm
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2) # make head be batch dim, i.e. (B, T, H, D) -> (B, H, T, D)
-
-        # Apply KV cache: insert current k,v into cache, get the full view so far
         if kv_cache is not None:
-            k, v = kv_cache.insert_kv(self.layer_idx, k, v)
-        Tq = q.size(2) # number of queries in this forward pass
-        Tk = k.size(2) # number of keys/values in total (in the cache + current forward pass)
+            raise NotImplementedError("MLA KV caching is not implemented yet. Pass kv_cache=None.")
 
-        # Attention: queries attend to keys/values autoregressively. A few cases to handle:
-        enable_gqa = self.n_head != self.n_kv_head # Group Query Attention (GQA): duplicate key/value heads to match query heads if desired
-        if kv_cache is None or Tq == Tk:
-            # During training (no KV cache), attend as usual with causal attention
-            # And even if there is KV cache, we can still use this simple version when Tq == Tk
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=enable_gqa)
-        elif Tq == 1:
-            # During inference but with a single query in this forward pass:
-            # The query has to attend to all the keys/values in the cache
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
-        else:
-            # During inference AND we have a chunk of queries in this forward pass:
-            # First, each query attends to all the cached keys/values (i.e. full prefix)
-            attn_mask = torch.zeros((Tq, Tk), dtype=torch.bool, device=q.device) # True = keep, False = mask
-            prefix_len = Tk - Tq
-            attn_mask[:, :prefix_len] = True
-            # Then, causal attention within this chunk
-            attn_mask[:, prefix_len:] = torch.tril(torch.ones((Tq, Tq), dtype=torch.bool, device=q.device))
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=enable_gqa)
+        # Query path: x -> q_latent -> (q_content, q_rope)
+        q_latent = self.w_dq(x)  # (B, T, d_c')
+        q_content = self.w_uq(q_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
+        q_rope = self.w_qr(q_latent).view(B, T, self.n_head, self.rope_dim)     # (B, T, H, d_h^R)
+
+        # Key/Value path: x -> kv_latent -> (k_content, v_content)
+        kv_latent = self.w_dkv(x)  # (B, T, d_c)
+        k_content = self.w_uk(kv_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
+        v_content = self.w_uv(kv_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
+
+        # Decoupled RoPE key: x -> k_rope (shared across heads)
+        k_rope = self.w_kr(x).view(B, T, 1, self.rope_dim).expand(-1, -1, self.n_head, -1)  # (B, T, H, d_h^R)
+
+        # Apply RoPE only on the RoPE subspace (q_rope, k_rope).
+        cos, sin = cos_sin
+        q_rope = apply_rotary_emb(q_rope, cos, sin)
+        k_rope = apply_rotary_emb(k_rope, cos, sin)
+
+        # Final Q/K used for attention are concatenations: [content ; rope].
+        q = torch.cat([q_content, q_rope], dim=-1)  # (B, T, H, d_h + d_h^R)
+        k = torch.cat([k_content, k_rope], dim=-1)  # (B, T, H, d_h + d_h^R)
+        # QK norm
+        q = norm(q)
+        k = norm(k)
+        # Make head be a batch dimension: (B, T, H, D) -> (B, H, T, D)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v_content.transpose(1, 2)
+
+        # Attention: queries attend to keys/values autoregressively (no KV cache yet)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
         # Re-assemble the heads side by side and project back to residual stream
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
@@ -151,8 +203,7 @@ class GPT(nn.Module):
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
         # In the future we can dynamically grow the cache, for now it's fine.
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute should be enough, TODO make nicer?
-        head_dim = config.n_embd // config.n_head
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
 
@@ -163,9 +214,7 @@ class GPT(nn.Module):
         wte (embedding):     normal, std=1.0
         lm_head:             normal, std=0.001
         for each block:
-            attn.c_q:        uniform, std=1/sqrt(n_embd)
-            attn.c_k:        uniform, std=1/sqrt(n_embd)
-            attn.c_v:        uniform, std=1/sqrt(n_embd)
+            attn.w_*:        uniform, std=1/sqrt(n_embd)  (MLA projections)
             attn.c_proj:     zeros
             mlp.c_fc:        uniform, std=1/sqrt(n_embd)
             mlp.c_proj:      zeros
@@ -179,30 +228,34 @@ class GPT(nn.Module):
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
-            torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
-            torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
-            torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_dq.weight, -s, s) # weights use Uniform to avoid outliers
+            torch.nn.init.uniform_(block.attn.w_uq.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_qr.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_dkv.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_uk.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_uv.weight, -s, s)
+            torch.nn.init.uniform_(block.attn.w_kr.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Rotary embeddings
-        head_dim = self.config.n_embd // self.config.n_head
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len)
         self.cos, self.sin = cos, sin
 
         # Cast token embeddings to bf16: optimizer can tolerate it and it saves memory
-        if self.transformer.wte.weight.device.type == "cuda":
+        if self.get_device().type == "cuda":
             self.transformer.wte.to(dtype=torch.bfloat16)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, base=10000, device=None):
         # TODO: bump base theta more? e.g. 100K is more common more recently
         # autodetect the device from model embeddings
         if device is None:
-            device = self.transformer.wte.weight.device
+            device = self.get_device()
+        rope_dim = self.config.get_rope_dim()
         # stride the channels
-        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        channel_range = torch.arange(0, rope_dim, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (base ** (channel_range / rope_dim))
         # stride the time steps
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
@@ -228,7 +281,11 @@ class GPT(nn.Module):
         """
         nparams = sum(p.numel() for p in self.parameters())
         nparams_embedding = self.transformer.wte.weight.numel()
-        l, h, q, t = self.config.n_layer, self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
+        qk_dim = self.config.get_head_dim() + self.config.get_rope_dim()
+        l = self.config.n_layer
+        h = self.config.n_head
+        q = qk_dim
+        t = self.config.sequence_len
         num_flops_per_token = 6 * (nparams - nparams_embedding) + 12 * l * h * q * t
         return num_flops_per_token
 
