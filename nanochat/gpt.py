@@ -118,9 +118,6 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, cos_sin, kv_cache):
         B, T, C = x.size()
 
-        if kv_cache is not None:
-            raise NotImplementedError("MLA KV caching is not implemented yet. Pass kv_cache=None.")
-
         # Query path: x -> q_latent -> (q_content, q_rope)
         q_latent = self.w_dq(x)  # (B, T, d_c')
         q_content = self.w_uq(q_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
@@ -128,30 +125,54 @@ class CausalSelfAttention(nn.Module):
 
         # Key/Value path: x -> kv_latent -> (k_content, v_content)
         kv_latent = self.w_dkv(x)  # (B, T, d_c)
-        k_content = self.w_uk(kv_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
-        v_content = self.w_uv(kv_latent).view(B, T, self.n_head, self.head_dim)  # (B, T, H, d_h)
-
-        # Decoupled RoPE key: x -> k_rope (shared across heads)
-        k_rope = self.w_kr(x).view(B, T, 1, self.rope_dim).expand(-1, -1, self.n_head, -1)  # (B, T, H, d_h^R)
 
         # Apply RoPE only on the RoPE subspace (q_rope, k_rope).
         cos, sin = cos_sin
         q_rope = apply_rotary_emb(q_rope, cos, sin)
-        k_rope = apply_rotary_emb(k_rope, cos, sin)
 
-        # Final Q/K used for attention are concatenations: [content ; rope].
+        # Final Q used for attention is concatenation: [content ; rope].
         q = torch.cat([q_content, q_rope], dim=-1)  # (B, T, H, d_h + d_h^R)
-        k = torch.cat([k_content, k_rope], dim=-1)  # (B, T, H, d_h + d_h^R)
-        # QK norm
+
+        # Decoupled RoPE key: x -> k_rope (shared across heads), apply RoPE at current positions
+        k_rope_new = self.w_kr(x).view(B, T, 1, self.rope_dim)  # (B, T, 1, d_h^R)
+        k_rope_new = apply_rotary_emb(k_rope_new, cos, sin).view(B, T, self.rope_dim)  # (B, T, d_h^R)
+
+        if kv_cache is None:
+            # No cache: this chunk only.
+            kv_latent_all, k_rope_all = kv_latent, k_rope_new
+        else:
+            # MLA cache: store compressed KV latent + RoPE key (shared across heads).
+            # Cache expects k_rope to already have rotary applied at the correct positions.
+            kv_latent_all, k_rope_all = kv_cache.insert_kv(self.layer_idx, kv_latent, k_rope_new)  # (B, S, d_c), (B, S, d_h^R)
+        S = kv_latent_all.size(1)  # total KV sequence length (past + current chunk)
+
+        # Reconstruct full per-head K/V content on-the-fly from KV latent.
+        k_content_all = self.w_uk(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
+        v_content_all = self.w_uv(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
+
+        # Expand shared k_rope across heads.
+        k_rope_all = k_rope_all.view(B, S, 1, self.rope_dim).expand(-1, -1, self.n_head, -1)  # (B, S, H, d_h^R)
+        k = torch.cat([k_content_all, k_rope_all], dim=-1)  # (B, S, H, d_h + d_h^R)
+
+        # QK norm. This is not extrictly following the DeepSeek-V2 paper (but helps with stability).
         q = norm(q)
         k = norm(k)
-        # Make head be a batch dimension: (B, T, H, D) -> (B, H, T, D)
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v_content.transpose(1, 2)
 
-        # Attention: queries attend to keys/values autoregressively (no KV cache yet)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        # Make head be a batch dimension: (B, T, H, D) -> (B, H, T, D)
+        q = q.transpose(1, 2)                  # (B, H, T, Dq)
+        k = k.transpose(1, 2)                  # (B, H, S, Dq)
+        v = v_content_all.transpose(1, 2)      # (B, H, S, d_h)
+
+        if kv_cache is None:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            # Causal attention with KV cache (S = past + current).
+            # When S != T, `is_causal=True` would be incorrect (it would only allow attending
+            # to the first i+1 keys). Instead, build an explicit mask in absolute positions.
+            q_pos = (S - T) + torch.arange(T, device=q.device)[:, None]       # (T, 1)
+            k_pos = torch.arange(S, device=q.device)[None, :]                 # (1, S)
+            attn_mask = k_pos <= q_pos                                        # (T, S) bool, True = keep, False = masked off.
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
 
         # Re-assemble the heads side by side and project back to residual stream
         y = y.transpose(1, 2).contiguous().view(B, T, -1)

@@ -86,10 +86,21 @@ class KVCache:
     Note that the .pos advances automatically after the last layer of the Transformer inserts.
     """
 
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers):
-        # Each of K/V is of shape (B, H, T, D) and we have one per layer of the Transformer.
-        self.kv_shape = (num_layers, 2, batch_size, num_heads, seq_len, head_dim)
-        self.kv_cache = None
+    def __init__(self, batch_size, seq_len, kv_latent_dim, rope_dim, num_layers):
+        """
+        DeepSeek-V2 Multi-head Latent Attention (MLA) cache.
+
+        We cache the compressed KV latent (c^{KV}) and the decoupled RoPE key part (k^R),
+        instead of the full per-head K/V tensors.
+
+        Shapes per layer:
+        - kv_latent: (B, T, d_c)
+        - k_rope:    (B, T, d_h^R)  (shared across heads, already RoPE-applied)
+        """
+        self.kv_latent_shape = (num_layers, batch_size, seq_len, kv_latent_dim)
+        self.k_rope_shape = (num_layers, batch_size, seq_len, rope_dim)
+        self.kv_latent_cache = None
+        self.k_rope_cache = None
         self.pos = 0 # current position in time in the cache
 
     def reset(self):
@@ -105,59 +116,93 @@ class KVCache:
         multiple samples in parallel from there.
         """
         # 1) validate the shapes
-        assert self.kv_cache is None, "Cannot prefill a non-empty KV cache"
-        assert other.kv_cache is not None, "Cannot prefill with a None KV cache"
+        assert self.kv_latent_cache is None and self.k_rope_cache is None, "Cannot prefill a non-empty KV cache"
+        assert other.kv_latent_cache is not None and other.k_rope_cache is not None, "Cannot prefill with an empty KV cache"
 
-        # Extract dimensions explicitly
-        self_layers, self_kv, self_batch, self_heads, self_seq, self_head_dim = self.kv_shape
-        other_layers, other_kv, other_batch, other_heads, other_seq, other_head_dim = other.kv_shape
+        # Validate dimensions.
+        # Both cached tensors share the same (layers, batch, seq) prefix, but differ in last dim:
+        # - kv_latent: d_c
+        # - k_rope:    d_h^R
+        self_layers, self_batch, self_seq, self_kv_latent_dim = self.kv_latent_shape
+        other_layers, other_batch, other_seq, other_kv_latent_dim = other.kv_latent_shape
+        rope_layers, rope_batch, rope_seq, self_rope_dim = self.k_rope_shape
+        other_rope_layers, other_rope_batch, other_rope_seq, other_rope_dim = other.k_rope_shape
 
-        # Validate dimensions
         assert self_layers == other_layers, f"Layer count mismatch: {self_layers} != {other_layers}"
-        assert self_kv == other_kv, f"K/V dimension mismatch: {self_kv} != {other_kv}"
-        assert self_heads == other_heads, f"Head count mismatch: {self_heads} != {other_heads}"
-        assert self_head_dim == other_head_dim, f"Head dim mismatch: {self_head_dim} != {other_head_dim}"
+        assert rope_layers == other_rope_layers == self_layers, "Layer count mismatch between kv_latent and k_rope caches"
 
         # Batch size can be expanded (other can be 1, self can be larger)
-        assert self_batch == other_batch or other_batch == 1, f"Batch size mismatch: {self_batch} vs {other_batch} (other must be 1 or equal)"
+        assert self_batch == other_batch or other_batch == 1, (
+            f"Batch size mismatch: {self_batch} vs {other_batch} (other must be 1 or equal)"
+        )
+        assert rope_batch == self_batch and other_rope_batch == other_batch, "Batch size mismatch between kv_latent and k_rope caches"
 
         # Sequence length: self must be longer than other
         assert self_seq >= other_seq, f"Sequence length mismatch: {self_seq} < {other_seq}"
+        assert rope_seq == self_seq and other_rope_seq == other_seq, "Sequence length mismatch between kv_latent and k_rope caches"
+
+        assert self_kv_latent_dim == other_kv_latent_dim, f"KV latent dim mismatch: {self_kv_latent_dim} != {other_kv_latent_dim}"
+        assert self_rope_dim == other_rope_dim, f"RoPE dim mismatch: {self_rope_dim} != {other_rope_dim}"
 
         # 2) initialize the cache
-        dtype, device = other.kv_cache.dtype, other.kv_cache.device
-        self.kv_cache = torch.empty(self.kv_shape, dtype=dtype, device=device)
-        # 3) copy the data over
-        self.kv_cache[:, :, :, :, :other.pos, :] = other.kv_cache
+        dtype, device = other.kv_latent_cache.dtype, other.kv_latent_cache.device
+        self.kv_latent_cache = torch.empty(self.kv_latent_shape, dtype=dtype, device=device)
+        self.k_rope_cache = torch.empty(self.k_rope_shape, dtype=dtype, device=device)
+
+        # 3) copy the data over (optionally expand along batch if other_batch==1)
+        if other_batch == self_batch:
+            self.kv_latent_cache[:, :, :other.pos, :] = other.kv_latent_cache[:, :, :other.pos, :]
+            self.k_rope_cache[:, :, :other.pos, :] = other.k_rope_cache[:, :, :other.pos, :]
+        else: # other_batch == 1, asserted above.
+            self.kv_latent_cache[:, :, :other.pos, :] = other.kv_latent_cache[:, :, :other.pos, :].expand(-1, self_batch, -1, -1)
+            self.k_rope_cache[:, :, :other.pos, :] = other.k_rope_cache[:, :, :other.pos, :].expand(-1, self_batch, -1, -1)
+
         # 4) update the pos
         self.pos = other.pos
 
-    def insert_kv(self, layer_idx, k, v):
+    def insert_kv(self, layer_idx, kv_latent, k_rope):
         # Lazy initialize the cache here because we need to know the dtype/device
-        if self.kv_cache is None:
-            self.kv_cache = torch.empty(self.kv_shape, dtype=k.dtype, device=k.device)
-        # Insert new keys/values to the cache and return the full cache so far
-        B, H, T_add, D = k.size()
-        t0, t1 = self.pos, self.pos + T_add
-        # Dynamically grow the cache if needed
-        if t1 > self.kv_cache.size(4):
+        if self.kv_latent_cache is None or self.k_rope_cache is None:
+            self.kv_latent_cache = torch.empty(self.kv_latent_shape, dtype=kv_latent.dtype, device=kv_latent.device)
+            self.k_rope_cache = torch.empty(self.k_rope_shape, dtype=k_rope.dtype, device=k_rope.device)
+
+        # Validate kv_latent/k_rope shapes and compute the [t0:t1) write range in the cache
+        batch_size, t_add, d_c = kv_latent.size()
+        rope_batch_size, rope_t_add, d_r = k_rope.size()
+        assert batch_size == rope_batch_size and t_add == rope_t_add, "kv_latent and k_rope must match in (B, T_add)"
+        t0, t1 = self.pos, self.pos + t_add
+
+        # Dynamically grow the cache if needed (grow by chunks of 1024 tokens)
+        if t1 > self.kv_latent_cache.size(2):
             t_needed = t1 + 1024 # as much as we need plus buffer of 1024
             t_needed = (t_needed + 1023) & ~1023 # then round up to the nearest multiple of 1024
-            additional_shape = list(self.kv_cache.shape)
-            additional_shape[4] = t_needed - self.kv_cache.size(4)
-            additional_cache = torch.empty(additional_shape, dtype=k.dtype, device=k.device)
-            self.kv_cache = torch.cat([self.kv_cache, additional_cache], dim=4).contiguous()
-            self.kv_shape = self.kv_cache.shape
-        # Insert k, v into the cache
-        self.kv_cache[layer_idx, 0, :, :, t0:t1, :] = k
-        self.kv_cache[layer_idx, 1, :, :, t0:t1, :] = v
-        # Return the full cached keys/values up to current position (as a view)
-        key_view = self.kv_cache[layer_idx, 0, :, :, :t1, :]
-        value_view = self.kv_cache[layer_idx, 1, :, :, :t1, :]
+
+            # Grow kv_latent cache
+            kv_latent_additional_shape = list(self.kv_latent_cache.shape)
+            kv_latent_additional_shape[2] = t_needed - self.kv_latent_cache.size(2)
+            kv_latent_additional = torch.empty(kv_latent_additional_shape, dtype=kv_latent.dtype, device=kv_latent.device)
+            self.kv_latent_cache = torch.cat([self.kv_latent_cache, kv_latent_additional], dim=2).contiguous()
+            self.kv_latent_shape = self.kv_latent_cache.shape
+
+            # Grow k_rope cache
+            k_rope_additional_shape = list(self.k_rope_cache.shape)
+            k_rope_additional_shape[2] = t_needed - self.k_rope_cache.size(2)
+            k_rope_additional = torch.empty(k_rope_additional_shape, dtype=k_rope.dtype, device=k_rope.device)
+            self.k_rope_cache = torch.cat([self.k_rope_cache, k_rope_additional], dim=2).contiguous()
+            self.k_rope_shape = self.k_rope_cache.shape
+
+        # Insert kv_latent and k_rope into the cache
+        self.kv_latent_cache[layer_idx, :, t0:t1, :] = kv_latent
+        self.k_rope_cache[layer_idx, :, t0:t1, :] = k_rope
+
+        # Return the full cached kv_latent/k_rope up to current position (as a view)
+        kv_latent_view = self.kv_latent_cache[layer_idx, :, :t1, :]
+        k_rope_view = self.k_rope_cache[layer_idx, :, :t1, :]
+
         # Increment pos after the last layer of the Transformer processes
-        if layer_idx == self.kv_cache.size(0) - 1:
+        if layer_idx == self.kv_latent_cache.size(0) - 1:
             self.pos = t1
-        return key_view, value_view
+        return kv_latent_view, k_rope_view
 
 
 # -----------------------------------------------------------------------------
@@ -215,7 +260,12 @@ class Engine:
 
         # 1) Run a batch 1 prefill of the prompt tokens
         m = self.model.config
-        kv_model_kwargs = {"num_heads": m.n_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+        # DeepSeek-V2 MLA cache: store (kv_latent, k_rope), not full per-head K/V.
+        kv_model_kwargs = {
+            "kv_latent_dim": m.get_mla_kv_latent_dim(),
+            "rope_dim": m.get_rope_dim(),
+            "num_layers": m.n_layer,
+        }
         kv_cache_prefill = KVCache(
             batch_size=1,
             seq_len=len(tokens),
