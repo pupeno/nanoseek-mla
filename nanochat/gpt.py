@@ -114,9 +114,23 @@ class CausalSelfAttention(nn.Module):
         self.w_uv = nn.Linear(self.kv_latent_dim, self.n_head * self.head_dim, bias=False)      # v^C
         self.w_kr = nn.Linear(self.n_embd, self.rope_dim, bias=False)                            # k^R (shared)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=False)
+        self.w_qk_absorbed = None
+        self.w_vo_absorbed = None
+        self.w_uk_qform = None
+
+    @torch.inference_mode()
+    def prepare_for_inference(self):
+        w_uq = self.w_uq.weight.view(self.n_head, self.head_dim, self.q_latent_dim)
+        w_uk = self.w_uk.weight.view(self.n_head, self.head_dim, self.kv_latent_dim)
+        w_uv = self.w_uv.weight.view(self.n_head, self.head_dim, self.kv_latent_dim)
+        w_o_t = self.c_proj.weight.t().view(self.n_embd, self.n_head, self.head_dim)
+        self.w_qk_absorbed = torch.einsum("hdq,hdc->hqc", w_uq, w_uk)
+        self.w_vo_absorbed = torch.einsum("hkd,mhd->hkm", w_uv.transpose(1, 2), w_o_t)
+        self.w_uk_qform = torch.einsum("hdk,hdl->hkl", w_uk, w_uk)
 
     def forward(self, x, cos_sin, kv_cache):
         B, T, C = x.size()
+        qk_dim = self.head_dim + self.rope_dim
 
         # Query path: x -> q_latent -> (q_content, q_rope)
         q_latent = self.w_dq(x)  # (B, T, d_c')
@@ -146,33 +160,65 @@ class CausalSelfAttention(nn.Module):
             kv_latent_all, k_rope_all = kv_cache.insert_kv(self.layer_idx, kv_latent, k_rope_new)  # (B, S, d_c), (B, S, d_h^R)
         S = kv_latent_all.size(1)  # total KV sequence length (past + current chunk)
 
-        # Reconstruct full per-head K/V content on-the-fly from KV latent.
-        k_content_all = self.w_uk(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
-        v_content_all = self.w_uv(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
-
-        # Expand shared k_rope across heads.
-        k_rope_all = k_rope_all.view(B, S, 1, self.rope_dim).expand(-1, -1, self.n_head, -1)  # (B, S, H, d_h^R)
-        k = torch.cat([k_content_all, k_rope_all], dim=-1)  # (B, S, H, d_h + d_h^R)
-
-        # QK norm. This is not extrictly following the DeepSeek-V2 paper (but helps with stability).
-        q = norm(q)
-        k = norm(k)
-
-        # Make head be a batch dimension: (B, T, H, D) -> (B, H, T, D)
-        q = q.transpose(1, 2)                  # (B, H, T, Dq)
-        k = k.transpose(1, 2)                  # (B, H, S, Dq)
-        v = v_content_all.transpose(1, 2)      # (B, H, S, d_h)
-
         if kv_cache is None:
+            # Reconstruct full per-head K/V content on-the-fly from KV latent.
+            k_content_all = self.w_uk(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
+            v_content_all = self.w_uv(kv_latent_all).view(B, S, self.n_head, self.head_dim)  # (B, S, H, d_h)
+
+            # Expand shared k_rope across heads.
+            k_rope_all = k_rope_all.view(B, S, 1, self.rope_dim).expand(-1, -1, self.n_head, -1)  # (B, S, H, d_h^R)
+            k = torch.cat([k_content_all, k_rope_all], dim=-1)  # (B, S, H, d_h + d_h^R)
+
+            # QK norm. This is not extrictly following the DeepSeek-V2 paper (but helps with stability).
+            q = norm(q)
+            k = norm(k)
+
+            # Make head be a batch dimension: (B, T, H, D) -> (B, H, T, D)
+            q = q.transpose(1, 2)                  # (B, H, T, Dq)
+            k = k.transpose(1, 2)                  # (B, H, S, Dq)
+            v = v_content_all.transpose(1, 2)      # (B, H, S, d_h)
+
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         else:
+            if (self.w_qk_absorbed is None or
+                self.w_qk_absorbed.device != self.w_uq.weight.device or
+                self.w_qk_absorbed.dtype != self.w_uq.weight.dtype):
+                self.prepare_for_inference()
+
+            # Content attention scores via absorbed matrix: (B, H, T, S)
+            content_scores = torch.einsum("btq,hqc,bsc->bhts", q_latent, self.w_qk_absorbed, kv_latent_all)
+
+            # RoPE attention scores: (B, H, T, S)
+            q_rope_t = q_rope.transpose(1, 2)  # (B, H, T, d_h^R)
+            k_rope_t = k_rope_all.view(B, S, 1, self.rope_dim).expand(-1, -1, self.n_head, -1).transpose(1, 2)
+            rope_scores = torch.einsum("bhtd,bhsd->bhts", q_rope_t, k_rope_t)
+
+            # QK norm: normalize scores using per-token rms of concatenated (content + rope).
+            eps = 1e-6
+            q_content_sq = q_content.pow(2).sum(-1)  # (B, T, H)
+            q_rope_sq = q_rope.pow(2).sum(-1)        # (B, T, H)
+            q_rms = torch.sqrt((q_content_sq + q_rope_sq) / qk_dim + eps).transpose(1, 2)  # (B, H, T)
+
+            k_rope_sq = k_rope_all.pow(2).sum(-1, keepdim=True)  # (B, S, 1)
+            k_content_sq = torch.einsum("bsk,hkl,bsl->bsh", kv_latent_all, self.w_uk_qform, kv_latent_all)
+            k_rms = torch.sqrt((k_content_sq + k_rope_sq) / qk_dim + eps).transpose(1, 2)  # (B, H, S)
+
+            denom = q_rms.unsqueeze(-1) * k_rms.unsqueeze(-2)
+            scores = (content_scores + rope_scores) / denom
+
+            # Scale by sqrt(d_h + d_h^R), matching scaled_dot_product_attention.
+            scores = scores / math.sqrt(qk_dim)
+
             # Causal attention with KV cache (S = past + current).
-            # When S != T, `is_causal=True` would be incorrect (it would only allow attending
-            # to the first i+1 keys). Instead, build an explicit mask in absolute positions.
-            q_pos = (S - T) + torch.arange(T, device=q.device)[:, None]       # (T, 1)
-            k_pos = torch.arange(S, device=q.device)[None, :]                 # (1, S)
-            attn_mask = k_pos <= q_pos                                        # (T, S) bool, True = keep, False = masked off.
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+            q_pos = (S - T) + torch.arange(T, device=scores.device)[:, None]  # (T, 1)
+            k_pos = torch.arange(S, device=scores.device)[None, :]            # (1, S)
+            attn_mask = k_pos <= q_pos                                        # (T, S)
+            scores = scores.masked_fill(~attn_mask, float("-inf"))
+            attn = F.softmax(scores.float(), dim=-1).to(kv_latent_all.dtype)
+
+            # Output via absorbed projection: (B, T, n_embd)
+            context_latent = torch.einsum("bhts,bsc->bhtc", attn, kv_latent_all)
+            y = torch.einsum("bhtc,hcm->btm", context_latent, self.w_vo_absorbed)
 
         # Re-assemble the heads side by side and project back to residual stream
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
