@@ -204,6 +204,26 @@ class KVCache:
             self.pos = t1
         return kv_latent_view, k_rope_view
 
+    def get_cache_stats(self):
+        if self.kv_latent_cache is None or self.k_rope_cache is None:
+            return {
+                "bytes": 0,
+                "dtype": None,
+                "device": None,
+                "shape": None,
+                "pos": self.pos,
+            }
+        return {
+            "bytes": (
+                self.kv_latent_cache.numel() * self.kv_latent_cache.element_size()
+                + self.k_rope_cache.numel() * self.k_rope_cache.element_size()
+            ),
+            "dtype": str(self.kv_latent_cache.dtype).replace("torch.", ""),
+            "device": str(self.kv_latent_cache.device),
+            "shape": list(self.kv_latent_cache.shape),
+            "pos": self.pos,
+        }
+
 
 # -----------------------------------------------------------------------------
 @torch.inference_mode()
@@ -248,6 +268,7 @@ class Engine:
         device = self.model.get_device()
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
+        self._last_kv_cache_stats = None
 
         # Get the special tokens we need to coordinate the tool use state machine
         get_special = lambda s: self.tokenizer.encode_special(s)
@@ -342,7 +363,9 @@ class Engine:
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
             logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
 
-    def generate_batch(self, tokens, num_samples=1, **kwargs):
+        self._last_kv_cache_stats = kv_cache_decode.get_cache_stats()
+
+    def generate_batch(self, tokens, num_samples=1, return_kv_cache_stats=False, **kwargs):
         """
         Non-streaming batch generation that just returns the final token sequences.
         Returns a list of token sequences (list of lists of ints).
@@ -364,6 +387,8 @@ class Engine:
             # Stop if all rows are completed
             if all(completed):
                 break
+        if return_kv_cache_stats:
+            return results, masks, self._last_kv_cache_stats
         return results, masks
 
 
