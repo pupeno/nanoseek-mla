@@ -1,66 +1,92 @@
 #!/usr/bin/env bash
 
-# Minimal train/eval script for MLA vs no-MLA.
-# - Runs tiny, fast configs that still exercise KV cache telemetry.
-# - Uses chat_eval on GSM8K, HumanEval, SpellingBee (generative tasks).
-# - No base_eval because it does not touch KV cache/Engine.
+# Full train/eval script for MLA vs no-MLA benchmarking.
+# Based on speedrun.sh but adapted for single GPU usage.
 # Run this script on BOTH branches with the same commands.
 
 set -euo pipefail
 
 # Keep artifacts in the default cache dir unless overridden.
+export OMP_NUM_THREADS=1
 export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$HOME/.cache/nanoseek-mla}"
 mkdir -p "$NANOCHAT_BASE_DIR"
 
 # Use a tag that includes the current branch to avoid collisions.
 MODEL_TAG="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown-branch)"
+echo "MODEL_TAG: $MODEL_TAG"
 
-# ---------------------------------------------------------------------------
-# Optional prep (only if you haven't already downloaded data / trained tokenizer)
+# -----------------------------------------------------------------------------
+# Python venv setup with uv
 
-# Ensure we have at least 2 shards so the train split isn't empty.
-# (The loader uses all but the last shard for train.)
-python -m nanochat.dataset -n 2
+# install uv (if not already installed)
+command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+# create a .venv local virtual environment (if it doesn't exist)
+[ -d ".venv" ] || uv venv
+# install the repo dependencies
+uv sync --extra gpu
+# activate venv so that `python` uses the project's venv instead of system python
+source .venv/bin/activate
 
-# Train a tiny tokenizer if one isn't present.
-if [ ! -d "$NANOCHAT_BASE_DIR/tokenizer" ]; then
-  python -m scripts.tok_train --max_chars=200000 --vocab_size=2048
+# -----------------------------------------------------------------------------
+# wandb setup
+if [ -z "${WANDB_RUN:-}" ]; then
+    # by default use "dummy" : it's handled as a special case, skips logging to wandb
+    WANDB_RUN=dummy
 fi
 
-# ---------------------------------------------------------------------------
-# Base pretraining (tiny)
+# -----------------------------------------------------------------------------
+# During the course of the run, we will be writing markdown reports to the report/
+# directory in the base dir. This command clears it out and writes a header section
+# with a bunch of system info and a timestamp that marks the start of the run.
+python -m nanochat.report reset
 
-python -m scripts.base_train \
-  --depth=4 --max_seq_len=2048 --device_batch_size=1 --total_batch_size=2048 \
-  --num_iterations=10 --eval_every -1 --core_metric_every -1 --sample_every -1 \
-  --save_every -1 --model_tag "$MODEL_TAG" --run dummy
+# -----------------------------------------------------------------------------
+# Tokenizer
 
-# ---------------------------------------------------------------------------
-# Midtraining (tiny)
+# Download the first ~2B characters of pretraining dataset
+python -m nanochat.dataset -n 8
+# Immediately also kick off downloading more shards in the background while tokenizer trains
+python -m nanochat.dataset -n 240 &
+DATASET_DOWNLOAD_PID=$!
+# train the tokenizer with vocab size 2**16 = 65536 on ~2B characters of data
+python -m scripts.tok_train --max_chars=2000000000 --vocab_size=65536
+# evaluate the tokenizer (report compression ratio etc.)
+python -m scripts.tok_eval
 
-# Identity conversations are required for mid/sft.
+# -----------------------------------------------------------------------------
+# Base model (pretraining)
+
+echo "Waiting for dataset download to complete..."
+wait $DATASET_DOWNLOAD_PID
+
+# pretrain the d20 model (single GPU, device_batch_size=2)
+python -m scripts.base_train --depth=20 --target_param_data_ratio=20 --device_batch_size=2 --save_every=1000 --model_tag="$MODEL_TAG" --run="$WANDB_RUN"
+# evaluate the model on a larger chunk of train/val data and draw some samples
+python -m scripts.base_loss --model_tag="$MODEL_TAG"
+# evaluate the model on CORE tasks
+python -m scripts.base_eval --model_tag="$MODEL_TAG"
+
+# -----------------------------------------------------------------------------
+# Midtraining (teach the model conversation special tokens, tool use, multiple choice)
+
+# download synthetic identity conversations
 IDENTITY_FILE="$NANOCHAT_BASE_DIR/identity_conversations.jsonl"
 if [ ! -f "$IDENTITY_FILE" ]; then
   curl -L -o "$IDENTITY_FILE" \
     https://karpathy-public.s3.us-west-2.amazonaws.com/identity_conversations.jsonl
 fi
 
-python -m scripts.mid_train \
-  --model_tag "$MODEL_TAG" --num_iterations 5 --device_batch_size 1 --max_seq_len 2048 \
-  --total_batch_size 2048 --eval_every 1 --eval_tokens 1024 --run dummy
+# run midtraining and eval the model (single GPU, device_batch_size=2)
+python -m scripts.mid_train --model_tag="$MODEL_TAG" --device_batch_size=2 --run="$WANDB_RUN"
+python -m scripts.chat_eval -i mid -g "$MODEL_TAG"
 
-# Chat eval on generative tasks (KV cache is exercised here).
-python -m scripts.chat_eval \
-  -i mid -g "$MODEL_TAG" -a "GSM8K|HumanEval|SpellingBee" -x 4 -m 64
+# -----------------------------------------------------------------------------
+# Supervised Finetuning (domain adaptation to each sequence all by itself per row)
 
-# ---------------------------------------------------------------------------
-# SFT (tiny) + chat eval
+# train sft and re-eval right away (single GPU, device_batch_size=2)
+python -m scripts.chat_sft --model_tag="$MODEL_TAG" --device_batch_size=2 --run="$WANDB_RUN"
+python -m scripts.chat_eval -i sft -g "$MODEL_TAG"
 
-python -m scripts.chat_sft \
-  --model_tag "$MODEL_TAG" --num_iterations 5 \
-  --device_batch_size 1 --target_examples_per_step 1 \
-  --eval_every 1000000000 --eval_metrics_every 1000000000 \
-  --run dummy
-
-python -m scripts.chat_eval \
-  -i sft -g "$MODEL_TAG" -a "GSM8K|HumanEval|SpellingBee" -x 4 -m 64
+# -----------------------------------------------------------------------------
+# Generate the full report by putting together all the sections
+python -m nanochat.report generate
