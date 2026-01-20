@@ -233,8 +233,10 @@ while True:
                     "vocab_size": tokenizer.get_vocab_size(),
                     "n_layer": depth,
                     "n_head": model.config.n_head,
-                    "n_kv_head": model.config.n_kv_head,
                     "n_embd": model.config.n_embd,
+                    "mla_kv_latent_dim": model.config.mla_kv_latent_dim,
+                    "mla_q_latent_dim": model.config.mla_q_latent_dim,
+                    "rope_dim": model.config.rope_dim,
                 },
                 "user_config": user_config, # inputs to the training script
             }
